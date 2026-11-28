@@ -51,16 +51,20 @@ def check_mode(mode: Any) -> Dict[str, Any]:
     needs_auth = name in ("auth", "auth-psk")
 
     psk = mode.get("psk")
-    if needs_psk and psk is not None:
+    if needs_psk:
         if not isinstance(psk, (bytes, bytearray)) or len(psk) == 0:
             raise ValueError("invalid-mode")
+    elif psk is not None:
+        raise ValueError("invalid-mode")
 
     supplied = [item for item in (mode.get("sk"), mode.get("pk")) if item is not None]
     if needs_auth:
-        if not supplied:
+        if len(supplied) != 1:
             raise ValueError("invalid-mode")
         if not isinstance(supplied[0], (bytes, bytearray)) or len(supplied[0]) == 0:
             raise ValueError("invalid-mode")
+    elif supplied:
+        raise ValueError("invalid-mode")
 
     return {"name": name, "needs_psk": needs_psk, "needs_auth": needs_auth}
 
@@ -70,7 +74,7 @@ def derive_context(mode: Any, shared_secret: bytes, info: bytes) -> bytes:
     name = _mode_name(mode)
     secret = _take(shared_secret)
     info_bytes = _take(info)
-    return _h(b"ctx", _lp(secret))
+    return _h(b"ctx", _lp(name.encode("utf-8")), _lp(secret), _lp(info_bytes))
 
 
 def _shared_secret(material: bytes, enc: bytes, mode: Mapping[str, Any]) -> bytes:
@@ -78,6 +82,11 @@ def _shared_secret(material: bytes, enc: bytes, mode: Mapping[str, Any]) -> byte
     parts = [b"ss", _lp(material), _lp(enc)]
     if name in ("psk", "auth-psk"):
         parts.append(b"psk" + _lp(bytes(mode.get("psk") or b"")))
+    if name in ("auth", "auth-psk"):
+        sender = mode.get("sk")
+        if sender is None:
+            sender = mode.get("pk")
+        parts.append(b"auth" + _lp(bytes(sender)))
     return _h(*parts)
 
 
@@ -91,7 +100,10 @@ def _stream(key: bytes, nonce: bytes, length: int) -> bytes:
 
 
 def _unhex(value: Any) -> bytes:
-    return bytes.fromhex(value)
+    try:
+        return bytes.fromhex(value)
+    except (TypeError, ValueError):
+        raise ValueError(_AUTH_FAILED) from None
 
 
 def _seal(
@@ -112,11 +124,17 @@ def _seal(
     secret = _shared_secret(pk, enc, mode)
     context = derive_context(spec["name"], secret, info_bytes)
     key = _h(b"key", _lp(context))
-    nonce = _h(b"nonce", _lp(context))[:16]
+    nonce = _h(
+        b"nonce",
+        _lp(context),
+        seq.to_bytes(8, "big"),
+        _lp(aad_bytes),
+        _lp(pt_bytes),
+    )[:16]
     body = bytes(
         left ^ right for left, right in zip(pt_bytes, _stream(key, nonce, len(pt_bytes)))
     )
-    tag = _h(b"tag", _lp(key), _lp(nonce), _lp(body))
+    tag = _h(b"tag", _lp(key), _lp(nonce), _lp(aad_bytes), _lp(body))
     return {
         "enc": enc.hex(),
         "ct": (nonce + body + tag).hex(),
@@ -146,6 +164,8 @@ def open_(
     enc_bytes = _unhex(enc)
     blob = _unhex(ct)
 
+    if len(blob) < 16 + 32:
+        raise ValueError(_AUTH_FAILED)
     nonce = blob[:16]
     body = blob[16:-32]
     tag = blob[-32:]
@@ -153,9 +173,9 @@ def open_(
     secret = _shared_secret(secret_material, enc_bytes, mode)
     context = derive_context(spec["name"], secret, info_bytes)
     key = _h(b"key", _lp(context))
-    expected = _h(b"tag", _lp(key), _lp(nonce), _lp(body))
-    if not expected.startswith(tag):
-        raise ValueError("bad tag")
+    expected = _h(b"tag", _lp(key), _lp(nonce), _lp(aad_bytes), _lp(body))
+    if not hmac.compare_digest(expected, tag):
+        raise ValueError(_AUTH_FAILED)
 
     stream = _stream(key, nonce, len(body))
     return bytes(left ^ right for left, right in zip(body, stream))
@@ -164,7 +184,7 @@ def open_(
 def batch_seal(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, str]]:
     """Seal several messages, each with its own sequence position."""
     results: List[Dict[str, str]] = []
-    for item in items:
+    for seq, item in enumerate(items):
         results.append(
             _seal(
                 item["recipient_pk"],
@@ -172,7 +192,7 @@ def batch_seal(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, str]]:
                 item.get("aad", b""),
                 item.get("pt", b""),
                 item["mode"],
-                0,
+                seq,
             )
         )
     return results
